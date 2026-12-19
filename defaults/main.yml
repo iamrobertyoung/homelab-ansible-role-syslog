@@ -19,3 +19,9 @@ syslog_destinations:
     framing: octet-counted
 
 # syslog_fqdn: Required - Fully qualified domain name of the host (used for TLS certificate paths)
+
+# Relay UDP syslog from devices that cannot send TLS, such as network equipment, to syslog_destinations.
+# IPv4 addresses or networks, such as 192.0.2.1 or 198.51.100.0/24.
+# Off while the list is empty, because an empty AllowedSender list would accept anyone who can reach the port.
+syslog_relay_allowed_senders: []
+syslog_relay_port: 514

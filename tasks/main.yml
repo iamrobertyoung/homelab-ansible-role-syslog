@@ -1,4 +1,31 @@
 ---
+# rsyslog drops an $AllowedSender entry it cannot parse, and with none left it accepts every sender.
+- name: Check syslog_relay_allowed_senders is a list
+  ansible.builtin.assert:
+    that:
+      - syslog_relay_allowed_senders is iterable
+      - syslog_relay_allowed_senders is not string
+      - syslog_relay_allowed_senders is not mapping
+    fail_msg: >-
+      syslog_relay_allowed_senders must be a list, such as [192.0.2.1, 198.51.100.0/24]; [] turns the relay off
+    quiet: true
+
+# IPv4 only, because the relay ruleset can test a sender against a range only with ip42num(), and dotted decimal
+# only, because rsyslog reads an octet with a leading zero as octal.
+- name: Check each relay sender is an IPv4 address or network
+  ansible.builtin.assert:
+    that:
+      - item is string
+      - item is match(syslog_relay_pattern)
+    fail_msg: >-
+      {{ item }} is not an IPv4 address or network such as 192.0.2.1 or 198.51.100.0/24;
+      the relay accepts IPv4 senders by address only
+    quiet: true
+  loop: "{{ syslog_relay_allowed_senders }}"
+  vars:
+    syslog_relay_octet: '(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+    syslog_relay_pattern: '^({{ syslog_relay_octet }}\.){3}{{ syslog_relay_octet }}(/([1-9]|[12][0-9]|3[0-2]))?\Z'
+
 - name: Update apt and install rsyslog
   become: true
   ansible.builtin.apt:

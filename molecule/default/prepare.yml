@@ -5,16 +5,52 @@
   hosts: all
   become: true
   tasks:
-    - name: Install openssl
+    - name: Install openssl and ca-certificates
       ansible.builtin.apt:
-        name: openssl
+        name:
+          - openssl
+          - ca-certificates
         update_cache: true
 
+    # Also the stand-in receiver's, so it names localhost and is trusted, as forwarding checks the CA bundle.
     - name: Create a self-signed certificate for syslog_fqdn
       ansible.builtin.command: >-
         openssl req -x509 -newkey rsa:2048 -nodes -days 1
         -subj /CN=test.example.com
+        -addext subjectAltName=DNS:test.example.com,DNS:localhost
         -keyout /etc/ssl/private/test.example.com.pem
         -out /etc/ssl/certs/test.example.com.crt
       args:
         creates: /etc/ssl/certs/test.example.com.crt
+
+    - name: Trust the certificate
+      ansible.builtin.copy:
+        src: /etc/ssl/certs/test.example.com.crt
+        dest: /usr/local/share/ca-certificates/test.example.com.crt
+        remote_src: true
+        mode: "0644"
+
+    - name: Update the CA bundle
+      ansible.builtin.command: update-ca-certificates
+      changed_when: true
+
+    - name: Create the rsyslog config directory before the role installs rsyslog
+      ansible.builtin.file:
+        path: /etc/rsyslog.d
+        state: directory
+        mode: "0755"
+
+    # In the same rsyslogd, on its own ruleset so what it receives is written to a file and not forwarded again.
+    - name: Add a stand-in TLS receiver
+      ansible.builtin.copy:
+        dest: /etc/rsyslog.d/00-molecule-receiver.conf
+        mode: "0644"
+        content: |
+          # Another UDP input's sender, which the relay must not forward.
+          $AllowedSender UDP, 127.0.0.2
+          module(load="imtcp" StreamDriver.Name="gtls" StreamDriver.Mode="1" StreamDriver.AuthMode="anon")
+          input(type="imtcp" port="6514" ruleset="molecule_receiver")
+          template(name="molecule_received" type="string" string="%hostname% %app-name% %procid% %msg%\n")
+          ruleset(name="molecule_receiver") {
+            action(type="omfile" file="/var/log/molecule-received.log" template="molecule_received")
+          }

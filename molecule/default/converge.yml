@@ -4,8 +4,14 @@
   become: true
   vars:
     syslog_fqdn: "test.example.com"
+    # The stand-in receiver prepare.yml adds, so no test run can write into a real destination.
+    # The default is checked by rendering it in verify.yml.
+    syslog_destinations:
+      - host: localhost
+        port: 6514
+        framing: octet-counted
+    syslog_relay_allowed_senders:
+      - 127.0.0.1
+      - 127.0.1.0/24
   roles:
-    # No syslog_destinations override: the default is what every consuming
-    # repo now gets from a version bump, so it is the thing worth testing.
-    # Overriding it is still supported and is what a future migration uses.
     - role: robertyoung.syslog
