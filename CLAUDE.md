@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-This is an Ansible role (`syslog`) for configuring rsyslog to forward logs to a Graylog server over TLS on Ubuntu/Debian systems.
+This is an Ansible role (`syslog`) for configuring rsyslog to forward logs to one or more destinations over TLS on Ubuntu/Debian systems, and optionally to relay UDP syslog from allowed senders to the same destinations.
 
 ## Development Commands
 
@@ -29,10 +29,10 @@ Uses `mise` for tool versions. Run `mise install` to set up, then `pip install -
 
 ## Role Structure
 
-- `tasks/main.yml` - Installs rsyslog packages and deploys configuration
+- `tasks/main.yml` - Validates the relay sender list, installs rsyslog packages and deploys configuration
 - `handlers/main.yml` - Rsyslog restart handler (triggered by config changes)
-- `defaults/main.yml` - Default variables (syslog_graylog_url, syslog_graylog_port)
-- `templates/01-graylog.conf.j2` - Rsyslog configuration template for TLS forwarding to Graylog
+- `defaults/main.yml` - Default variables (syslog_destinations, syslog_relay_allowed_senders, syslog_relay_port)
+- `templates/syslog-forward.conf.j2` - Rsyslog configuration template for TLS forwarding and the optional UDP relay
 - `molecule/default/` - Molecule test configuration and verification playbooks
 
 ## Required Variables

@@ -20,9 +20,12 @@ DefaultNetstreamDriver="gtls"
 DefaultNetstreamDriverCAFile="/etc/ssl/certs/ca-certificates.crt"
 DefaultNetstreamDriverCertFile="/etc/ssl/certs/{{ syslog_fqdn }}.crt"
 DefaultNetstreamDriverKeyFile="/etc/ssl/private/{{ syslog_fqdn }}.pem"
+{% if syslog_relay_allowed_senders %}
+# A relayed line with no hostname is given the sender's name, which with DNS on is its reverse lookup rather than its address. Only remote messages are looked up, so the host's own are unaffected.
+net.enableDNS="off"
+{% endif %}
 )
-{% for destination in syslog_destinations %}
-
+{% macro forward(destination) %}
 action(
   type="omfwd"
   Target="{{ destination.host }}"
@@ -36,4 +39,33 @@ action(
   StreamDriverAuthMode="x509/name"
   Template="RSYSLOG_SyslogProtocol23Format"
 )
+{% endmacro %}
+{% for destination in syslog_destinations %}
+
+{{ forward(destination) | trim }}
 {% endfor %}
+{% if syslog_relay_allowed_senders %}
+
+# The legacy directive, because imudp's own AllowedSender parameter arrived in 8.2608.0, newer than any packaged rsyslog this role supports. It applies to every UDP input in the daemon, not only this one.
+$AllowedSender UDP, {{ syslog_relay_allowed_senders | join(', ') }}
+module(load="imudp")
+input(type="imudp" port="{{ syslog_relay_port }}" ruleset="syslog_relay")
+
+# Its own ruleset, so relayed messages are forwarded and nothing else: they never reach the distribution's local log files or the host's own forwarding.
+ruleset(name="syslog_relay") {
+{% set ranges = [] %}
+{% for sender in syslog_relay_allowed_senders %}
+{%   set address, _, bits = sender.partition('/') %}
+{%   set octets = address.split('.') | map('int') | list %}
+{%   set size = 2 ** (32 - (bits or 32) | int) %}
+{%   set low = (octets[0] * 16777216 + octets[1] * 65536 + octets[2] * 256 + octets[3]) // size * size %}
+{%   set _ = ranges.append('(ip42num($fromhost-ip) >= %d and ip42num($fromhost-ip) <= %d)' % (low, low + size - 1)) %}
+{% endfor %}
+  # $AllowedSender UDP lines elsewhere on the host widen the list this input admits, so the role's own senders are checked again. RainerScript has no CIDR test, hence numeric ranges.
+  if {{ ranges | join(' or ') }} then {
+{% for destination in syslog_destinations %}
+{{ forward(destination) | trim | indent(4, first=true) }}
+{% endfor %}
+  }
+}
+{% endif %}

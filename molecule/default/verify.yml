@@ -46,39 +46,146 @@
         fail_msg: "01-graylog.conf still present; every message would be forwarded twice"
         success_msg: "01-graylog.conf removed"
 
-    - name: Read forwarding config content
-      ansible.builtin.slurp:
-        src: /etc/rsyslog.d/01-syslog-forward.conf
-      register: forward_content
+    # Before the defaults are loaded, which would outrank these vars.
+    - name: Run the role with relay senders rsyslog would drop
+      vars:
+        invalid_senders:
+          - ""
+          - router.example.com
+          - "[2001:db8::1]"
+          - 192.0.2.0/0
+          - 198.51.100.0/33
+          - 192.0.2.010
+          - 256.0.2.1
+          - "192.0.2.1\n"
+      block:
+        - name: Include the role with an invalid sender list
+          ansible.builtin.include_role:
+            name: robertyoung.syslog
+          vars:
+            syslog_fqdn: "test.example.com"
+            syslog_relay_allowed_senders: "{{ ['192.0.2.1'] + invalid_senders }}"
+
+        - name: Fail, as the role accepted the invalid senders
+          ansible.builtin.fail:
+            msg: "the role accepted relay senders rsyslog would drop"
+      rescue:
+        - name: Assert exactly the invalid senders were refused
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_result.results is defined
+              - ansible_failed_result.results | selectattr('failed') | map(attribute='item') | list == invalid_senders
+            fail_msg: >-
+              {{ ansible_failed_result.msg }}
+              {{ ansible_failed_result.results | default([]) | selectattr('failed') | map(attribute='item') | list }}
+            success_msg: "every invalid sender was refused"
+
+    # Converge uses a stand-in, so the default config is rendered here.
+    - name: Load the role defaults
+      ansible.builtin.include_vars:
+        file: "{{ lookup('env', 'MOLECULE_PROJECT_DIRECTORY') }}/defaults/main.yml"
+
+    - name: Render the default forwarding config
+      ansible.builtin.set_fact:
+        relay_off_conf: "{{ lookup('ansible.builtin.template', project + '/templates/syslog-forward.conf.j2') }}"
+      vars:
+        project: "{{ lookup('env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+        syslog_fqdn: "test.example.com"
+
+    - name: Assert the relay is off by default
+      ansible.builtin.assert:
+        that:
+          - "'imudp' not in relay_off_conf"
+          - "'enableDNS' not in relay_off_conf"
+        fail_msg: "the default config turns on the relay or changes DNS lookups"
+        success_msg: "the relay is off by default"
 
     - name: Assert the default destination is rendered
       ansible.builtin.assert:
         that:
-          - "'syslog.k8s.local.iamrobertyoung.co.uk' in (forward_content.content | b64decode)"
-          - "'6514' in (forward_content.content | b64decode)"
-          - "'TCP_Framing=\"octet-counted\"' in (forward_content.content | b64decode)"
+          - "'syslog.k8s.local.iamrobertyoung.co.uk' in relay_off_conf"
+          - "'6514' in relay_off_conf"
+          - "'TCP_Framing=\"octet-counted\"' in relay_off_conf"
         fail_msg: "01-syslog-forward.conf does not render the default destination"
         success_msg: "01-syslog-forward.conf renders the default destination"
 
     - name: Assert Graylog is not forwarded to
       ansible.builtin.assert:
         that:
-          - "'graylog' not in (forward_content.content | b64decode)"
-          - "'5140' not in (forward_content.content | b64decode)"
+          - "'graylog' not in relay_off_conf"
+          - "'5140' not in relay_off_conf"
         fail_msg: "Graylog is still a destination; the v2 default should not include it"
         success_msg: "Graylog is not a destination"
 
     - name: Assert no module load that rsyslog rejects
       ansible.builtin.assert:
         that:
-          - "'module(load=\"gtls\")' not in (forward_content.content | b64decode)"
-          - "'module(load=\"imuxsock\")' not in (forward_content.content | b64decode)"
+          - "'module(load=\"gtls\")' not in relay_off_conf"
+          - "'module(load=\"imuxsock\")' not in relay_off_conf"
         fail_msg: "a rejected module load is back; rsyslogd -N1 will exit non-zero"
         success_msg: "no rejected module loads"
 
     - name: Validate the running rsyslog configuration
       ansible.builtin.command: rsyslogd -N1
       changed_when: false
+
+    # The receiver's log outlives a verify run, so each run's lines carry their own marker.
+    - name: Mark this run's messages
+      ansible.builtin.set_fact:
+        relay_marker: "{{ now(utc=true).strftime('%Y%m%d%H%M%S%f') }}"
+
+    # The container's own address is allowed by nothing, 127.0.0.2 only by prepare's other UDP list, and
+    # 127.0.0.1 and 127.0.1.0/24 by the role. Lines that must not be relayed go first, so the wait below is for the
+    # last line sent.
+    # Two allowed lines have no hostname, where a naive parser would take the tag for one.
+    - name: Send UDP syslog to the relay
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import socket, sys
+            container, marker = sys.argv[1], sys.argv[2]
+            for source, line in (
+                (container, "<134>Dec 19 10:00:00 dnsmasq[7]: from a denied address"),
+                ("127.0.0.2", "<134>Dec 19 10:00:00 dnsmasq[7]: from another input's sender"),
+                ("127.0.0.1", "<134>Dec 19 10:00:01 dnsmasq[7]: hostless with a pid"),
+                ("127.0.0.1", "<134>Dec 19 10:00:02 ntpd: hostless without a pid"),
+                ("127.0.1.5", "<134>Dec 19 10:00:03 switch1 lldpd[5]: from an allowed network"),
+                ("127.0.0.1", "<134>Dec 19 10:00:04 router1 dhcpd[42]: with a hostname"),
+            ):
+                sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sender.bind((source, 0))
+                sender.sendto(f"{line} {marker}\n".encode(), (container, 514))
+          - "{{ ansible_default_ipv4.address }}"
+          - "{{ relay_marker }}"
+      changed_when: false
+
+    - name: Wait for the relayed messages to reach the receiver
+      ansible.builtin.wait_for:
+        path: /var/log/molecule-received.log
+        search_regex: "(?m)^router1 dhcpd 42 +with a hostname {{ relay_marker }}$"
+        timeout: 60
+
+    - name: Read what the receiver got
+      ansible.builtin.slurp:
+        src: /var/log/molecule-received.log
+      register: received
+
+    - name: Assert relayed messages carry the sender's address or own hostname
+      vars:
+        lines: "{{ (received.content | b64decode).splitlines() | select('search', ' ' ~ relay_marker ~ '$') | list }}"
+      ansible.builtin.assert:
+        that:
+          - lines | select('match', '^127\\.0\\.0\\.1 dnsmasq 7 +hostless with a pid ') | list | length == 1
+          - lines | select('match', '^127\\.0\\.0\\.1 ntpd - +hostless without a pid ') | list | length == 1
+          - lines | select('match', '^switch1 lldpd 5 +from an allowed network ') | list | length == 1
+          - lines | select('match', '^router1 dhcpd 42 +with a hostname ') | list | length == 1
+          - lines | select('search', 'from a denied address ') | list | length == 0
+          - lines | select('search', "from another input's sender ") | list | length == 0
+          - lines | length == 4
+        fail_msg: "relayed messages arrived wrong, or a sender outside the role's list was forwarded: {{ lines }}"
+        success_msg: "relayed messages arrived once each with the expected HOSTNAME and APP-NAME"
 
     - name: Gather service facts
       ansible.builtin.service_facts:
